@@ -19,6 +19,7 @@ use App\Services\TrafficResetService;
 use App\Utils\Helper;
 use Carbon\Carbon;
 use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 
 class Plugin extends AbstractPlugin
@@ -28,19 +29,19 @@ class Plugin extends AbstractPlugin
 
   protected array $commandConfigs = [
     '/start' => ['description' => '开始使用', 'handler' => 'handleStartCommand'],
-    '/menu' => ['description' => '打开菜单', 'handler' => 'handleStartCommand'],
-    '/account' => ['description' => '账户概览', 'handler' => 'handleAccountCommand'],
-    '/bind' => ['description' => '绑定账号', 'handler' => 'handleBindCommand'],
-    '/traffic' => ['description' => '查看流量', 'handler' => 'handleTrafficCommand'],
-    '/getlatesturl' => ['description' => '获取订阅链接', 'handler' => 'handleGetLatestUrlCommand'],
-    '/reminders' => ['description' => '提醒设置', 'handler' => 'handleRemindersCommand'],
-    '/tickets' => ['description' => '我的工单', 'handler' => 'handleTicketsCommand'],
-    '/newticket' => ['description' => '联系客服', 'handler' => 'handleNewTicketCommand'],
+    '/menu' => ['description' => '打开菜单', 'handler' => 'handleStartCommand', 'group_button' => '去私聊打开菜单'],
+    '/account' => ['description' => '账户概览', 'handler' => 'handleAccountCommand', 'group_button' => '去私聊查看账户'],
+    '/bind' => ['description' => '绑定账号', 'handler' => 'handleBindCommand', 'group_button' => '去私聊绑定账号'],
+    '/traffic' => ['description' => '查看流量', 'handler' => 'handleTrafficCommand', 'group_button' => '去私聊查流量'],
+    '/getlatesturl' => ['description' => '获取订阅链接', 'handler' => 'handleGetLatestUrlCommand', 'group_button' => '去私聊获取订阅'],
+    '/reminders' => ['description' => '提醒设置', 'handler' => 'handleRemindersCommand', 'group_button' => '去私聊设置提醒'],
+    '/tickets' => ['description' => '我的工单', 'handler' => 'handleTicketsCommand', 'group_button' => '去私聊查看工单'],
+    '/newticket' => ['description' => '联系客服', 'handler' => 'handleNewTicketCommand', 'group_button' => '去私聊联系客服'],
     '/cancel' => ['description' => '取消当前输入', 'handler' => 'handleCancelCommand'],
-    '/unbind' => ['description' => '解绑账号', 'handler' => 'handleUnbindCommand'],
-    '/help' => ['description' => '查看帮助', 'handler' => 'handleHelpCommand'],
-    '/coupon' => ['description' => '领取优惠券', 'handler' => 'handleCouponCommand'],
-    '/mycoupons' => ['description' => '我的优惠券', 'handler' => 'handleMyCouponsCommand'],
+    '/unbind' => ['description' => '解绑账号', 'handler' => 'handleUnbindCommand', 'group_button' => '去私聊管理绑定'],
+    '/help' => ['description' => '查看帮助', 'handler' => 'handleHelpCommand', 'group_button' => '去私聊查看帮助'],
+    '/coupon' => ['description' => '领取优惠券', 'handler' => 'handleCouponCommand', 'group_button' => '去私聊领券'],
+    '/mycoupons' => ['description' => '我的优惠券', 'handler' => 'handleMyCouponsCommand', 'group_button' => '去私聊查看我的优惠券'],
   ];
 
   public function boot(): void
@@ -161,13 +162,41 @@ class Plugin extends AbstractPlugin
   protected function checkPrivateChat(object $msg): bool
   {
     if (!$msg->is_private) {
-      $this->sendMessage($msg, '请在私聊中使用此命令', []);
+      $username = $this->getBotUsername($msg);
+      $command = $msg->command ?? '';
+      $button = $this->commandConfigs[$command]['group_button'] ?? null;
+      $payload = $button ? 'group_' . substr($command, 1) : 'group';
+      $markup = $username ? ['inline_keyboard' => [[
+        ['text' => $button ?? '💬 前往机器人私聊', 'url' => 'https://t.me/' . rawurlencode($username) . '?start=' . $payload],
+      ]]] : [];
+      $this->sendMessage($msg, $username
+        ? '群聊中无法执行此操作。点击下方按钮，在私聊中点「开始」即可继续。'
+        : '群聊中无法执行此操作。请打开机器人的私聊，发送命令继续。', $markup);
       return false;
     }
     if (isset($msg->sender_id) && (int) $msg->sender_id !== (int) $msg->chat_id) {
       return false;
     }
     return true;
+  }
+
+  protected function getBotUsername(object $msg): ?string
+  {
+    if (!empty($msg->bot_username)) {
+      return ltrim((string) $msg->bot_username, '@');
+    }
+
+    try {
+      $username = Cache::remember(
+        'telegram:bot-name:' . md5((string) admin_setting('telegram_bot_token', '')),
+        3600,
+        fn () => $this->telegramService->getMe()->result->username ?? null
+      );
+      return is_string($username) && $username !== '' ? $username : null;
+    } catch (\Throwable $e) {
+      Log::notice('无法获取 Telegram Bot 用户名，群聊引导将不包含私聊按钮');
+      return null;
+    }
   }
 
   protected function getBoundUser(object $msg): ?User
@@ -188,6 +217,17 @@ class Plugin extends AbstractPlugin
   {
     if (!$this->checkPrivateChat($msg)) {
       return;
+    }
+    if ($msg->command === '/start' && count($msg->args ?? []) === 1 && str_starts_with($msg->args[0], 'group_')) {
+      $command = '/' . substr($msg->args[0], 6);
+      if (isset($this->commandConfigs[$command]['group_button'])) {
+        // Use only the allowlisted destination; never forward arguments from a shared link.
+        $destination = clone $msg;
+        $destination->text = $destination->command = $command;
+        $destination->args = [];
+        $this->{$this->commandConfigs[$command]['handler']}($destination);
+        return;
+      }
     }
     if ($msg->command === '/start' && isset($msg->args[0]) && str_starts_with($msg->args[0], 'bind_')) {
       $code = substr($msg->args[0], 5);

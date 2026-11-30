@@ -247,7 +247,7 @@ class TelegramBotTest extends TestCase
         $this->plugin->handleMessage(false, [$this->message('/start', [
             'args' => ['bind_' . $code], 'is_private' => false,
         ])]);
-        $this->assertSentText('请在私聊中使用此命令');
+        $this->assertSentText('群聊中无法执行此操作');
         $this->plugin->handleMessage(false, [$this->message('/start', ['args' => ['bind_bad']])]);
         $this->assertSentText('绑定链接已失效');
         $this->assertNull($user->fresh()->telegram_id);
@@ -285,9 +285,43 @@ class TelegramBotTest extends TestCase
     {
         $this->user();
         $this->plugin->handleStartCommand($this->message('/start', ['is_private' => false]));
-        Http::assertSentCount(1);
-        $this->assertSentText('请在私聊中使用此命令');
-        Http::assertNotSent(fn (ClientRequest $request) => str_contains($request['text'], '@example.test'));
+        Http::assertSent(fn (ClientRequest $request) => str_ends_with($request->url(), '/sendMessage')
+            && str_contains($request['text'], '群聊中无法执行此操作')
+            && $request['reply_markup']['inline_keyboard'][0][0]['url'] === 'https://t.me/test_bot?start=group');
+        $this->assertSentText('群聊中无法执行此操作');
+        Http::assertNotSent(fn (ClientRequest $request) => str_ends_with($request->url(), '/sendMessage')
+            && str_contains($request['text'], '@example.test'));
+    }
+
+    public function test_group_coupon_button_opens_available_campaigns_in_private_without_claiming(): void
+    {
+        $this->user();
+        $campaign = CouponCampaign::create([
+            'name' => '周末优惠', 'type' => 1, 'value' => 500, 'enabled' => true,
+            'claim_started_at' => time() - 3600, 'claim_ended_at' => time() + 3600, 'coupon_valid_days' => 7,
+        ]);
+        $this->webhook(['message' => [
+            'message_id' => 1, 'chat' => ['id' => -123, 'type' => 'supergroup'],
+            'from' => ['id' => 2002], 'text' => '/coupon@test_bot do-not-forward',
+        ]]);
+        Http::assertSent(fn (ClientRequest $r) => str_ends_with($r->url(), '/sendMessage') && $r['chat_id'] === -123
+            && $r['reply_markup']['inline_keyboard'] === [[['text' => '去私聊领券', 'url' => 'https://t.me/test_bot?start=group_coupon']]]);
+        $this->webhook(['message' => [
+            'message_id' => 2, 'chat' => ['id' => 1001, 'type' => 'private'],
+            'from' => ['id' => 1001], 'text' => '/start group_coupon',
+        ]]);
+        Http::assertSent(fn (ClientRequest $r) => str_ends_with($r->url(), '/sendMessage') && $r['chat_id'] === 1001 && $r['text'] === '可领取的优惠活动：'
+            && $r['reply_markup']['inline_keyboard'][0][0]['callback_data'] === 'tg:coupon_claim:' . $campaign->id);
+        $this->assertSame(0, CouponClaim::count());
+    }
+
+    public function test_group_coupon_link_still_requires_binding_and_unknown_destinations_open_the_menu(): void
+    {
+        $this->plugin->handleStartCommand($this->message('/start', ['args' => ['group_coupon']]));
+        $this->assertSentText('请先绑定账号');
+        $this->plugin->handleStartCommand($this->message('/start', ['args' => ['group_coupon_claim:1']]));
+        $this->assertSentText('欢迎');
+        $this->assertSame(0, CouponClaim::count());
     }
 
     public function test_overused_traffic_never_displays_negative_remaining_bytes(): void
