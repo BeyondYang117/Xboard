@@ -6,17 +6,21 @@ use App\Exceptions\ApiException;
 use App\Exceptions\TelegramApiException;
 use App\Http\Controllers\V1\Guest\TelegramController;
 use App\Jobs\SendTelegramJob;
+use App\Jobs\SendTelegramPublicationJob;
 use App\Jobs\SendTelegramReminderJob;
 use App\Jobs\SendTelegramTicketReplyJob;
 use App\Models\Plan;
+use App\Models\Notice;
 use App\Models\CouponCampaign;
 use App\Models\CouponClaim;
 use App\Models\Order;
+use App\Models\Server;
 use App\Models\Plugin as PluginRecord;
 use App\Models\Ticket;
 use App\Models\TicketMessage;
 use App\Models\User;
 use App\Services\Plugin\HookManager;
+use App\Services\NodeProbe\NodeProbe;
 use App\Services\Plugin\PluginManager;
 use App\Services\TelegramBindingService;
 use App\Services\CouponCampaignService;
@@ -27,6 +31,7 @@ use App\Services\TelegramTicketService;
 use App\Services\TicketService;
 use App\Support\Setting;
 use Carbon\Carbon;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request as ClientRequest;
@@ -126,6 +131,174 @@ class TelegramBotTest extends TestCase
     {
         parse_str(parse_url($link['url'], PHP_URL_QUERY), $query);
         return substr($query['start'], 5);
+    }
+
+    private function publicationConfig(array $config): void
+    {
+        $this->enableReminderPlugin($config);
+        $this->plugin->setConfig($config);
+    }
+
+    public function test_notice_publication_skips_drafts_rollback_and_stale_edits(): void
+    {
+        Queue::fake();
+        $this->publicationConfig(['node_status_chat_id' => '-12345']);
+        $notice = Notice::create(['title' => '维护', 'content' => '草稿', 'show' => false]);
+        DB::beginTransaction();
+        $notice->update(['show' => true]);
+        DB::rollBack();
+        Queue::assertNothingPushed();
+
+        $notice->refresh()->update(['show' => true]);
+        $notice->update(['sort' => 2]);
+        $notice->update(['content' => '<p>请看<br><a href="https://example.test/news">详情</a> &amp; 说明</p>']);
+        $notice->update(['content' => $notice->content]);
+        Queue::assertPushed(SendTelegramPublicationJob::class, 2);
+        [$old, $current] = Queue::pushed(SendTelegramPublicationJob::class)->all();
+        $this->app->call([$old, 'handle']);
+        Http::assertNothingSent();
+        $this->app->call([$current, 'handle']);
+        Http::assertSent(fn ($request) => $request['chat_id'] === -12345
+            && str_contains($request['text'], "公告更新｜维护\n\n请看\n详情 (https://example.test/news) & 说明"));
+        $notice->update(['show' => false]);
+        $this->app->call([$current, 'handle']);
+        Http::assertSentCount(1);
+    }
+
+    public function test_publication_requires_a_group_and_respects_settings_at_send_time(): void
+    {
+        Queue::fake();
+        foreach ([[], ['publication_chat_id' => '1001', 'node_status_chat_id' => '-10'],
+            ['publication_chat_id' => '-10', 'enable_notice_publication' => false]] as $config) {
+            $this->publicationConfig($config);
+            Notice::create(['title' => '公告', 'content' => '正文', 'show' => true]);
+        }
+        Queue::assertNothingPushed();
+        $this->publicationConfig(['publication_chat_id' => '-20', 'node_status_chat_id' => '-10']);
+        Notice::create(['title' => '公告', 'content' => str_repeat('🌐', 4200), 'show' => true]);
+        $job = Queue::pushed(SendTelegramPublicationJob::class)->sole();
+        $this->app->call([$job, 'handle']);
+        Http::assertSent(fn ($r) => $r['chat_id'] === -20 && str_ends_with($r['text'], '前往网站：https://example.test')
+            && str_contains($r['text'], '…') && strlen(mb_convert_encoding($r['text'], 'UTF-16LE', 'UTF-8')) <= 8192);
+        $this->publicationConfig(['node_status_chat_id' => '-10']);
+        $this->app->call([$job, 'handle']);
+        Http::assertSentCount(1);
+    }
+
+    public function test_plan_publication_only_announces_a_public_listing_with_a_purchase_period(): void
+    {
+        Queue::fake();
+        $this->publicationConfig(['publication_chat_id' => '-30']);
+        $plan = Plan::create(['name' => '基础套餐', 'group_id' => 1, 'transfer_enable' => 30, 'sell' => false,
+            'show' => false, 'prices' => ['reset_traffic' => 5]]);
+        $plan->update(['show' => true]);
+        $plan->update(['sell' => true]);
+        Queue::assertNothingPushed();
+        $plan->update(['prices' => ['monthly' => 12.5, 'reset_traffic' => 5]]);
+        $plan->update(['sort' => 8, 'prices' => ['monthly' => 15, 'reset_traffic' => 5]]);
+        $job = Queue::pushed(SendTelegramPublicationJob::class)->sole();
+        $this->app->call([$job, 'handle']);
+        Http::assertSent(fn ($r) => $r['chat_id'] === -30 && str_contains($r['text'], "套餐上架｜基础套餐\n流量：30 GB\n月付：¥15.00")
+            && !str_contains($r['text'], '重置'));
+        $plan->update(['show' => false]);
+        $this->app->call([$job, 'handle']);
+        Http::assertSentCount(1);
+
+        $this->user(['plan_id' => $plan->id, 'expired_at' => null]);
+        $plan->update(['show' => true, 'capacity_limit' => 1]);
+        $this->app->call([Queue::pushed(SendTelegramPublicationJob::class)->last(), 'handle']);
+        Http::assertSentCount(1);
+    }
+
+    public function test_node_status_edits_one_pin_and_alerts_only_on_confirmed_changes(): void
+    {
+        $this->enableReminderPlugin(['node_status_chat_id' => '-10012345']);
+        $attributes = ['type' => 'trojan', 'host' => 'example.test', 'port' => '443', 'server_port' => 443, 'rate' => 1];
+        Server::create(['name' => '香港 A', 'show' => true] + $attributes);
+        Server::create(['name' => '香港 B', 'show' => true] + $attributes);
+        Server::create(['name' => '隐藏', 'show' => false] + $attributes);
+        $results = ['failed', 'ok', 'failed', 'failed', 'failed', 'failed', 'unsupported', 'ok'];
+        $targets = [];
+        $this->mock(NodeProbe::class)->shouldReceive('probe')->andReturnUsing(
+            function ($node, $mode, $target) use (&$results, &$targets) {
+                $this->assertSame('proxy', $mode);
+                $this->assertNotSame('隐藏', $node->name);
+                if ($node->name === '香港 B') {
+                    return ['state' => 'ok'];
+                }
+                $targets[] = $target;
+                return ['state' => array_shift($results)];
+            }
+        );
+        $methods = $alerts = $reports = [];
+        Http::swap(new Factory());
+        Http::fake(function (ClientRequest $request) use (&$methods, &$alerts, &$reports) {
+            $method = basename($request->url());
+            $methods[] = $method;
+            $this->assertSame(-10012345, $request['chat_id']);
+            if ($method === 'editMessageText' || $method === 'pinChatMessage') {
+                $this->assertSame(73, $request['message_id']);
+            }
+            if (str_starts_with($request['text'] ?? '', '节点状态变更')) {
+                $alerts[] = $request['text'];
+            } elseif (isset($request['text'])) {
+                $reports[] = $request['text'];
+            }
+            return Http::response(['ok' => true, 'result' => ['message_id' => 73]]);
+        });
+
+        foreach (['19:00', '20:00', '21:00', '22:00', '23:00', '00:00', '07:00'] as $hour) {
+            Carbon::setTestNow(Carbon::parse("2026-12-02 {$hour}", 'Asia/Shanghai'));
+            $this->artisan('telegram:node-status')->assertSuccessful();
+        }
+        $this->assertSame(['cloudflare', 'google', 'cloudflare', 'google', 'cloudflare', 'google', 'cloudflare', 'cloudflare'], $targets);
+        $this->assertSame(['sendMessage', 'pinChatMessage', 'editMessageText', 'sendMessage', 'editMessageText',
+            'editMessageText', 'editMessageText', 'sendMessage'], $methods);
+        $this->assertCount(2, $alerts);
+        $this->assertStringContainsString('故障 · 香港 A（同地区可用：香港 B）', $alerts[0]);
+        $this->assertStringContainsString('恢复 · 香港 A', $alerts[1]);
+        $this->assertStringContainsString('未检测 · 香港 A', $reports[3]);
+        $this->assertStringContainsString('23:00 北京时间 · 下次检测 明天 08:00', $reports[4]);
+    }
+
+    public function test_node_status_schedule_uses_beijing_hours_independent_of_app_timezone(): void
+    {
+        $schedule = new Schedule('UTC');
+        $this->plugin->setConfig(['node_status_chat_id' => '-10012345', 'node_status_start_hour' => '9']);
+        $this->plugin->schedule($schedule);
+        $event = collect($schedule->events())->first(fn ($event) => str_contains($event->command ?? '', 'telegram:node-status'));
+        $this->assertNotNull($event);
+        foreach (['00:00' => false, '01:00' => true, '14:30' => false, '15:00' => true, '16:00' => false] as $utc => $due) {
+            Carbon::setTestNow(Carbon::parse("2026-12-02 {$utc}", 'UTC'));
+            $this->assertSame($due, $event->isDue($this->app), $utc);
+        }
+    }
+
+    public function test_node_status_reuses_message_after_pin_error_and_replaces_deleted_message(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-12-02 12:00', 'Asia/Shanghai'));
+        $this->enableReminderPlugin(['node_status_chat_id' => '-10012345']);
+        Http::swap(new Factory());
+        $failure = ['ok' => false, 'error_code' => 400];
+        Http::fakeSequence()
+            ->push(['ok' => true, 'result' => ['message_id' => 73]])
+            ->push($failure + ['description' => 'not enough rights'], 400)
+            ->push($failure + ['description' => 'message is not modified'], 400)
+            ->push(['ok' => true])
+            ->push($failure + ['description' => 'message to edit not found'], 400)
+            ->push(['ok' => true, 'result' => ['message_id' => 91]])
+            ->push(['ok' => true]);
+        try {
+            $this->artisan('telegram:node-status')->run();
+            $this->fail('Expected pin to fail');
+        } catch (TelegramApiException $e) {
+            $this->assertSame(400, $e->getCode());
+        }
+        $this->artisan('telegram:node-status')->assertSuccessful();
+        $this->artisan('telegram:node-status')->assertSuccessful();
+        $this->assertDatabaseHas('v2_telegram_node_status', ['message_id' => 91, 'pinned' => true]);
+        $this->assertSame(['sendMessage', 'pinChatMessage', 'editMessageText', 'pinChatMessage',
+            'editMessageText', 'sendMessage', 'pinChatMessage'], Http::recorded()->map(fn ($pair) => basename($pair[0]->url()))->all());
     }
 
     public function test_website_link_binds_only_after_private_bot_confirmation_and_cannot_be_reused(): void

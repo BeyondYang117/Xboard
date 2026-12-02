@@ -10,8 +10,10 @@ use App\Models\User;
 use App\Services\Plugin\AbstractPlugin;
 use App\Services\Plugin\HookManager;
 use App\Services\TelegramBindingService;
+use App\Services\TelegramPublicationService;
 use App\Services\CouponCampaignService;
 use App\Services\TelegramReminderService;
+use App\Services\TelegramNodeStatusService;
 use App\Services\TelegramService;
 use App\Services\TelegramTicketService;
 use App\Services\TicketService;
@@ -56,12 +58,22 @@ class Plugin extends AbstractPlugin
     $this->listen('ticket.reply.user.after', [$this, 'sendTicketNotify'], 10);
     $this->listen('ticket.reply.admin.after', [$this, 'sendUserTicketReplyNotify'], 10);
     $this->listen('payment.notify.success', [$this, 'sendPaymentNotify'], 10);
+    $this->listen('notice.published', fn ($event) => app(TelegramPublicationService::class)
+      ->queue($event[0], $this->getConfig(), $event[1]));
+    $this->listen('plan.listed', fn ($plan) => app(TelegramPublicationService::class)
+      ->queue($plan, $this->getConfig()));
   }
 
   public function schedule(Schedule $schedule): void
   {
     $schedule->call(fn () => app(TelegramReminderService::class)->dispatch($this->getConfig()))
       ->name('telegram:reminders')->everyFifteenMinutes()->withoutOverlapping(10)->onOneServer();
+    if (trim((string) $this->getConfig('node_status_chat_id', '')) !== '') {
+      $start = TelegramNodeStatusService::startHour($this->getConfig());
+      $hours = $start === 23 ? '23' : "{$start}-23";
+      $schedule->command('telegram:node-status')->cron("0 {$hours} * * *")->timezone('Asia/Shanghai')
+        ->onOneServer()->runInBackground();
+    }
   }
 
   public function sendPaymentNotify(Order $order): void

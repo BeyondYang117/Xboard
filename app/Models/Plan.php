@@ -302,6 +302,18 @@ class Plan extends Model
         return array_key_exists($period, self::getAvailablePeriods());
     }
 
+    public function subscriptionPrices(): array
+    {
+        $prices = array_intersect_key($this->prices ?? [], self::getAvailablePeriods());
+        unset($prices[self::PERIOD_RESET_TRAFFIC]);
+        return array_filter($prices, fn ($price) => is_numeric($price) && $price >= 0);
+    }
+
+    public function isPubliclyListed(): bool
+    {
+        return $this->show && $this->sell && $this->subscriptionPrices() !== [];
+    }
+
     public function users(): HasMany
     {
         return $this->hasMany(User::class);

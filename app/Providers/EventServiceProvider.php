@@ -5,8 +5,10 @@ namespace App\Providers;
 use App\Models\Server;
 use App\Models\ServerRoute;
 use App\Models\Plan;
+use App\Models\Notice;
 use App\Models\User;
 use App\Observers\PlanObserver;
+use App\Observers\NoticeObserver;
 use App\Observers\ServerObserver;
 use App\Observers\ServerRouteObserver;
 use App\Observers\UserObserver;
@@ -32,6 +34,7 @@ class EventServiceProvider extends ServiceProvider
 
         User::observe(UserObserver::class);
         Plan::observe(PlanObserver::class);
+        Notice::observe(NoticeObserver::class);
         Server::observe(ServerObserver::class);
         ServerRoute::observe(ServerRouteObserver::class);
 

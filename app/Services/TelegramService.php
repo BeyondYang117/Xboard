@@ -49,6 +49,41 @@ class TelegramService
         $this->request('answerCallbackQuery', ['callback_query_id' => $callbackId]);
     }
 
+    public function createStatusMessage(int $chatId, string $text): int
+    {
+        $response = $this->request('sendMessage', [
+            'chat_id' => $chatId, 'text' => $text, 'disable_notification' => true,
+            'link_preview_options' => ['is_disabled' => true],
+        ]);
+        return $response->result->message_id;
+    }
+
+    /** Returns false when the saved message was deleted and must be replaced. */
+    public function editStatusMessage(int $chatId, int $messageId, string $text): bool
+    {
+        try {
+            $this->request('editMessageText', [
+                'chat_id' => $chatId, 'message_id' => $messageId, 'text' => $text,
+                'link_preview_options' => ['is_disabled' => true],
+            ]);
+        } catch (TelegramApiException $e) {
+            if ($e->getCode() === 400 && str_contains($e->getMessage(), 'message to edit not found')) {
+                return false;
+            }
+            if ($e->getCode() !== 400 || !str_contains($e->getMessage(), 'message is not modified')) {
+                throw $e;
+            }
+        }
+        return true;
+    }
+
+    public function pinStatusMessage(int $chatId, int $messageId): void
+    {
+        $this->request('pinChatMessage', [
+            'chat_id' => $chatId, 'message_id' => $messageId, 'disable_notification' => true,
+        ]);
+    }
+
     public function approveChatJoinRequest(int $chatId, int $userId): void
     {
         $this->request('approveChatJoinRequest', [
